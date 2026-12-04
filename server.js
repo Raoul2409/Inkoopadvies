@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const express = require('express');
 const { Pool, poolConfig, ensureSchema } = require('./db');
 const { analyseCsv, importDocs } = require('./lib/import-docs');
+const { repairDocs } = require('./lib/repair-mojibake');
 const pg = require('pg');
 
 const PORT = +process.env.PORT || 3000;
@@ -218,6 +219,8 @@ let server;
 async function main() {
   await ensureSchema(pool);
   await startListener();
+  /* eenmalig herstel van verminkte tekens ("CafÃ©"); een fout hier mag het starten niet blokkeren */
+  await repairDocs(pool).catch(e => console.error('[herstel] mislukt:', e.message));
   server = app.listen(PORT, () => console.log(`Inkoopbudget draait op poort ${PORT}`));
 }
 function shutdown() {

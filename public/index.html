@@ -1537,7 +1537,35 @@ function aImport(){
     ${weeks.length?`<div class="tw"><table><thead><tr><th>Week</th><th>Dagen</th>${locs.map(l=>`<th class="n">${esc(l)}</th>`).join('')}<th class="n">Totaal ex btw</th></tr></thead><tbody>
     ${weeks.slice(0,30).map(e=>`<tr><td class="nw">Week ${weekNo(e.w)} <span class="muted small">${weekRange(e.w)} ${e.w.slice(0,4)}</span></td><td>${e.days===7?'<span class="tag ok">7 van 7</span>':`<span class="tag">${e.days} van 7</span>`}</td>${locs.map(l=>`<td class="n">${eur(e.byLoc[l]||0)}</td>`).join('')}<td class="n">${eur(e.tot)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="muted">Nog niets geïmporteerd.</p>'}
     ${S.imports.length?`<details style="margin-top:.6rem"><summary>Importlog</summary><div class="tw"><table><thead><tr><th>Moment</th><th>Bestand</th><th>Periode</th><th class="n">Regels</th><th class="n">Uitgesloten</th><th class="n">Omzet</th></tr></thead><tbody>${S.imports.map(x=>`<tr><td class="nw">${fmtDate(localYMD(x.at))} ${new Date(x.at).toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit'})}</td><td>${esc(x.file)}</td><td class="nw">${x.from?fmtDate(x.from)+' – '+fmtDate(x.to):''}</td><td class="n">${x.rows}</td><td class="n">${x.excl}</td><td class="n">${eur(x.total)}</td></tr>`).join('')}</tbody></table></div></details>`:''}
-  </section>`;
+  </section>
+  ${supaSection()}`;
+}
+/* eenmalig: Supabase CSV-export van de tabel docs overzetten naar deze database */
+const SUPA={file:null, csv:null, report:null, error:null, busy:false, overwrite:false};
+function supaSection(){
+  const s=SUPA, r=s.report; let body='';
+  if(s.busy) body=`<p class="muted">Bezig…</p>`;
+  else if(s.error) body=`<div class="notice bad">${esc(s.error)}</div>`;
+  else if(r&&!r.ok) body=`<div class="notice bad">${r.nErrors} fout${r.nErrors===1?'':'en'} in ${esc(s.file)}, er is niets geïmporteerd:<br>${r.errors.map(esc).join('<br>')}</div>`;
+  else if(r&&r.dry){ const n=r.fresh+(s.overwrite?r.differ.length:0);
+    body=`<p class="calm" style="margin-top:.8rem">Controle van ${esc(s.file)}: ${Object.entries(r.byPrefix).map(([k,v])=>esc(k)+' '+v).join(', ')}.</p>
+      <div class="kpis">${kpi(r.total,'Documenten in bestand')}${kpi(r.fresh,'Nieuw')}${kpi(r.same,'Al aanwezig, gelijk')}${kpi(r.differ.length,'Al aanwezig, anders')}</div>
+      ${r.differ.length?`<div class="notice" style="margin-top:.8rem">Deze staan al in de database met andere inhoud: ${r.differ.slice(0,12).map(esc).join(', ')}${r.differ.length>12?' …':''}. Standaard blijven ze ongemoeid.</div>
+        <label class="switch" style="margin-top:.4rem"><input type="checkbox" data-ch="supaOver" ${s.overwrite?'checked':''}> Toch vervangen door de versie uit het bestand</label>`:''}
+      <div class="row" style="margin-top:.8rem"><button class="btn primary" data-act="supaImport" ${n?'':'disabled'}>${n?n+' document'+(n===1?'':'en')+' importeren':'Niets te importeren'}</button><button class="btn" data-act="supaCancel">Annuleren</button></div>`; }
+  else if(r) body=`<div class="notice info" style="margin-top:.8rem">Klaar: ${r.written} document${r.written===1?'':'en'} overgezet. Alle schermen laden de gegevens opnieuw.</div>`;
+  return `<section class="section"><h3>Gegevens uit Supabase overzetten</h3>
+    <p class="calm" style="margin-top:0">Eenmalig bij de overstap. Kies de CSV-export van de tabel docs (Supabase › Table Editor › docs › Export). Eerst volgt een controle; er wordt pas iets opgeslagen als je op importeren klikt. Bestaande gegevens worden niet overschreven, tenzij je dat aanzet.</p>
+    <label class="btn">CSV kiezen<input type="file" accept=".csv,text/csv" data-ch="supaFile" hidden></label>${body}</section>`;
+}
+async function supaRun(dry){
+  const s=SUPA; s.busy=true; s.error=null; bump();
+  try{ const r=await api('POST','api/admin/import-docs',{csv:s.csv, dry, overwrite:s.overwrite},true); s.report=r;
+    if(!dry&&r.ok){ s.csv=null; toast(`Overgezet: ${r.written} document${r.written===1?'':'en'}`); } }
+  catch(e){ const d=dbErr(e); s.error=e&&e.status===429?'Te veel foute pincodes. Probeer het over een kwartier opnieuw.'
+      : d.code==='invalid_argument'?'De pincode is niet (meer) geldig. Open Beheer opnieuw met de juiste pincode.'
+      : d.code==='unavailable'?'Geen verbinding met de server. Probeer het opnieuw.':'Importeren mislukt: '+(d.message||'onbekende fout'); }
+  s.busy=false; bump();
 }
 /* periode van de export: uit de bestandsnaam (…2026-09-01_0000-2026-09-30_0000…), anders de gekozen week */
 function chipEditor(g,k,label,addKey){
@@ -1741,6 +1769,8 @@ document.addEventListener('click', async ev=>{
       await saveCfg(c=>{ const n=normCfg(c); c.excl=n.excl; c.sep=n.sep; if(!c[g][k].some(x=>normV(x)===normV(val))) c[g][k].push(val); }); u.imp[key]=''; break; }
     case 'doImport': doImport(); return;
     case 'cancelImport': u.imp.preview=null; break;
+    case 'supaImport': if(SUPA.csv&&!SUPA.busy) supaRun(false); return;
+    case 'supaCancel': Object.assign(SUPA,{file:null,csv:null,report:null,error:null,overwrite:false}); break;
   }
   bump();
 });
@@ -1783,6 +1813,11 @@ document.addEventListener('change', async ev=>{
     case 'regstart': await saveCfg(c=>{ c.start=el.value||null; }); toast(el.value?'Budget telt vanaf '+fmtDate(el.value)+' '+el.value.slice(0,4):'Startdatum gewist'); return;
     case 'inclOut': u.imp.inclOut=el.checked; break;
     case 'file': if(el.files&&el.files[0]) readImportFile(el.files[0]); el.value=''; return;
+    case 'supaFile':{ const f=el.files&&el.files[0]; el.value=''; if(!f) return;
+      Object.assign(SUPA,{file:f.name, report:null, error:null, overwrite:false});
+      try{ SUPA.csv=decodeText(await f.arrayBuffer()); }catch(e){ SUPA.error='Het bestand kon niet worden gelezen.'; bump(); return; }
+      supaRun(true); return; }
+    case 'supaOver': SUPA.overwrite=el.checked; break;
     case 'prog':{ const wk=el.dataset.wk, s=el.value.trim(); const n=s===''?null:parseAmount(s);
       if(n!=null&&(!isFinite(n)||n<0)){ toast('Vul een bedrag in, bijvoorbeeld 45000 of 45.000,00.'); bump(); return; }
       const w={...S.prog}; if(n==null) delete w[wk]; else w[wk]=r2(n);

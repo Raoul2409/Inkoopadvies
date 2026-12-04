@@ -7,6 +7,7 @@ const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
 const { Pool, poolConfig, ensureSchema } = require('./db');
+const { analyseCsv, importDocs } = require('./lib/import-docs');
 const pg = require('pg');
 
 const PORT = +process.env.PORT || 3000;
@@ -111,6 +112,21 @@ api.delete('/docs/*', async (req, res, next) => {
   try {
     await pool.query('DELETE FROM docs WHERE path = $1', [p]);
     res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+/* Supabase CSV-export overzetten (Beheer › Import), alleen met pincode.
+   dry=true: alleen controleren; dry=false: schrijven in één transactie. */
+api.post('/admin/import-docs', async (req, res, next) => {
+  const no = adminCheck(req); if (no) return res.status(no[0]).json({ error: no[1] });
+  const b = req.body || {};
+  if (typeof b.csv !== 'string' || !b.csv) return res.status(400).json({ error: 'bad_body' });
+  try {
+    const { docs, errors, byPrefix } = analyseCsv(b.csv);
+    if (errors.length) return res.json({ ok: false, errors: errors.slice(0, 20), nErrors: errors.length });
+    if (!docs.length) return res.json({ ok: false, errors: ['Het bestand bevat geen documenten.'], nErrors: 1 });
+    const report = await importDocs(pool, docs, { dry: b.dry !== false, overwrite: b.overwrite === true });
+    res.json({ ok: true, byPrefix, ...report });
   } catch (e) { next(e); }
 });
 

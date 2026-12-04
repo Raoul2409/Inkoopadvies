@@ -12,7 +12,7 @@ Inkoopbudget en besteladvies. Draait op **Scalingo** (Node/Express + Scalingo Po
   - `POST /api/check-pin`: pincode controleren voor Beheer. Na 8 foute pogingen in 15 minuten wordt dat IP-adres 15 minuten geblokkeerd.
   - `GET /api/events`: live-updates (server-sent events). Elke wijziging in de tabel `docs` geeft via een PostgreSQL-trigger (`LISTEN/NOTIFY`) een melding, ook als je met meerdere containers draait of via het importscript schrijft.
 - `db.js`: databaseverbinding en tabel. De tabel `docs` wordt bij het starten automatisch aangemaakt.
-- `scripts/import-supabase-csv.js`: zet een CSV-export van de Supabase-tabel `docs` over.
+- `lib/import-docs.js`: controle en import van een CSV-export van de Supabase-tabel `docs`, gebruikt door Beheer › Import en door `scripts/import-supabase-csv.js`.
 
 ## Omgevingsvariabelen
 
@@ -31,15 +31,16 @@ Inkoopbudget en besteladvies. Draait op **Scalingo** (Node/Express + Scalingo Po
 ## Gegevens uit Supabase overzetten
 
 1. In Supabase: Table Editor › `docs` › Export › **Export table as CSV**. Zet dit bestand **niet** in GitHub (`.gitignore` sluit `*.csv` uit).
-2. Eerst een proefdraai, dan echt:
+2. Open de nieuwe app, ga naar **Beheer › Import** en kies onderaan bij **Gegevens uit Supabase overzetten** het CSV-bestand.
+3. Je ziet eerst een controle (nieuw, al aanwezig, anders). Er wordt pas iets opgeslagen als je op **importeren** klikt. Bestaande gegevens blijven standaard ongemoeid. Bij één onleesbare regel wordt niets geschreven.
+4. Doe dit vóórdat medewerkers de nieuwe link gebruiken, en laat in Supabase niemand meer invoeren tussen export en import.
 
-   ```
-   scalingo --app <jouw-app> run --file ./docs_rows.csv "node scripts/import-supabase-csv.js /tmp/uploads/docs_rows.csv --dry-run"
-   scalingo --app <jouw-app> run --file ./docs_rows.csv "node scripts/import-supabase-csv.js /tmp/uploads/docs_rows.csv"
-   ```
+Via de opdrachtregel kan het ook (zelfde controle):
 
-   Het script voegt standaard alleen paden toe die nog niet bestaan. Bestaat een pad al met andere inhoud, dan meldt het dat en slaat het over; met `--overwrite` vervang je die alsnog. Alles gaat in één transactie: bij een onleesbare regel wordt niets geschreven.
-3. Doe dit vóórdat medewerkers de nieuwe link gebruiken, en laat in Supabase niemand meer invoeren tussen export en import.
+```
+scalingo --app <jouw-app> run --file ./docs_rows.csv "node scripts/import-supabase-csv.js /tmp/uploads/docs_rows.csv --dry-run"
+scalingo --app <jouw-app> run --file ./docs_rows.csv "node scripts/import-supabase-csv.js /tmp/uploads/docs_rows.csv"
+```
 
 ## Lokaal draaien
 

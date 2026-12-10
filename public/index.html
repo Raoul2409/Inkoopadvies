@@ -606,11 +606,13 @@ const newId=p=>p+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
 function normCfg(d){
   d=d||{};
   return {
-    suppliers:(d.suppliers||[]).map(s=>({id:s.id, name:s.name||'Naamloos', archived:!!s.archived, rates:(s.rates||[]).filter(r=>r&&r.from).slice().sort((a,b)=>a.from<b.from?-1:a.from>b.from?1:0)})),
+    suppliers:(d.suppliers||[]).map(s=>({id:s.id, name:s.name||'Naamloos', archived:!!s.archived, inv:(s.inv===true||s.inv===false)?s.inv:null, rates:(s.rates||[]).filter(r=>r&&r.from).slice().sort((a,b)=>a.from<b.from?-1:a.from>b.from?1:0)})),
     people:(d.people||[]).map(p=>({id:p.id, name:p.name||'Naamloos', archived:!!p.archived})),
     rates:(d.rates||[]).filter(r=>r&&r.from).slice().sort((a,b)=>a.from<b.from?-1:a.from>b.from?1:0),
     start:(typeof d.start==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(d.start))?d.start:null,
     recover:(typeof d.recover==='number')?d.recover:null,
+    window:(typeof d.window==='number')?d.window:null,
+    invSkip:(d.invSkip&&typeof d.invSkip==='object')?d.invSkip:{},
     excl:{ category:(d.excl&&Array.isArray(d.excl.category))?d.excl.category:[], categoryType:(d.excl&&Array.isArray(d.excl.categoryType))?d.excl.categoryType:[] },
     sep:{ label:(d.sep&&d.sep.label)||'Catering', category:(d.sep&&Array.isArray(d.sep.category))?d.sep.category:['Doormeals'], categoryType:(d.sep&&Array.isArray(d.sep.categoryType))?d.sep.categoryType:['Catering'] }
   };
@@ -738,6 +740,7 @@ function rebuildOrders(){
 function orderPath(o){ return `bestellingen/${o.date.slice(0,4)}/items/${o.id}`; }
 async function saveOrder(o, old){
   const body={sid:o.sid, pid:o.pid, amount:r2(o.amount), date:o.date, createdAt:o.createdAt||new Date().toISOString(), dev:o.dev||devId()};
+  if(o.inv) body.inv=String(o.inv);
   if(old) body.updatedAt=new Date().toISOString();
   const ok=await setDoc(orderPath(o), body);
   if(ok && old && old.date.slice(0,4)!==o.date.slice(0,4)) await delDoc(orderPath(old));
@@ -766,36 +769,54 @@ function supShares(wk){ return memo('sh'+wk,()=>{
   if(!tot) return null; const shares=new Map(); by.forEach((v,k)=>shares.set(k,v/tot));
   return {weeks:weeks.slice().reverse(), shares};
 }); }
-/* herstel: een overschrijding van een leverancier wordt gelijk verdeeld over de K weken erna van zijn budget afgehaald.
-   De overschrijding telt t.o.v. het aangepaste budget, dus wie niet herstelt bouwt nieuwe overschrijding op. */
-function recoverWeeks(){ const k=S.cfg&&S.cfg.recover; return (k===0||k===1||k===2||k===4)?k:2; }
+/* periode: het weekbudget van een leverancier wordt beoordeeld over de lopende week plus de weken ervoor
+   (standaard 4 weken samen). Ruimte = som van de weekbudgetten in die periode − wat er in die periode is besteld.
+   Zo telt een grote levering of een factuur over twee weken mee over de hele periode, en vangt een rustige week
+   een drukke op. Een overschrijding blijft vanzelf meetellen zolang die week in de periode valt. */
+function budgetWindow(){ const k=S.cfg&&S.cfg.window; return (k===1||k===2||k===4||k===6)?k:4; }
+function recoverWeeks(){ return 0; } /* vervangen door de periode hierboven */
 function firstBudgetWeek(){ const st=regStart(); return st?isoWeekKey(st):(S.orders.length?isoWeekKey(S.orders[0].date):null); }
-function weekPlan(wk){ return memo('wp'+wk,()=>{
+/* per week: totaalbudget, verdeling en besteding per leverancier */
+function weekBase(wk){ return memo('wb'+wk,()=>{
   const T=weekBudgetTotal(wk), sh=supShares(wk), days=new Set(fromStart(weekDates(wk))), spent=new Map();
   S.orders.forEach(o=>{ if(days.has(o.date)) spent.set(o.sid,(spent.get(o.sid)||0)+o.amount); });
-  const K=recoverWeeks(), fw=firstBudgetWeek(), rec=new Map(), recFrom=new Map();
-  if(K>0&&fw) for(let j=1;j<=K;j++){ const pw=addWeeks(wk,-j); if(pw<fw) break;
-    weekPlan(pw).forEach((r,sid)=>{ if(r.over>0){ rec.set(sid,(rec.get(sid)||0)+r.over/K); (recFrom.get(sid)||recFrom.set(sid,[]).get(sid)).push(weekNo(pw)); } }); }
-  const out=new Map(), ids=new Set([...(sh?sh.shares.keys():[]), ...spent.keys(), ...rec.keys()]);
-  ids.forEach(sid=>{ const base=(T!=null&&sh)?T*(sh.shares.get(sid)||0):null, r=rec.get(sid)||0, budget=base==null?null:Math.max(0,base-r), sp=spent.get(sid)||0;
-    out.set(sid,{base,rec:base==null?0:Math.min(r,base),recFrom:(recFrom.get(sid)||[]).sort((a,b)=>a-b),budget,spent:sp,over:budget==null?0:Math.max(0,sp-budget)}); });
+  return {T, sh, spent, ok:T!=null&&!!sh};
+}); }
+/* de weken in de periode die eindigt bij wk (alleen weken vanaf de startdatum met een budget) */
+function windowWeeks(wk){ const fw=firstBudgetWeek(), out=[];
+  for(let j=budgetWindow()-1;j>=0;j--){ const w=addWeeks(wk,-j); if(fw&&w<fw) continue; if(weekBase(w).ok) out.push(w); }
+  return out; }
+function weekPlan(wk){ return memo('wp'+wk,()=>{
+  const cur=weekBase(wk), ws=cur.ok?windowWeeks(wk):[], ids=new Set([...cur.spent.keys()]);
+  if(cur.sh) cur.sh.shares.forEach((v,k)=>ids.add(k));
+  ws.forEach(w=>{ const b=weekBase(w); b.sh.shares.forEach((v,k)=>ids.add(k)); b.spent.forEach((v,k)=>ids.add(k)); });
+  const out=new Map();
+  ids.forEach(sid=>{ const base=cur.ok?cur.T*(cur.sh.shares.get(sid)||0):null; let budget=0, spent=0;
+    ws.forEach(w=>{ const b=weekBase(w); budget+=b.T*(b.sh.shares.get(sid)||0); spent+=b.spent.get(sid)||0; });
+    out.set(sid,{base, weekSpent:cur.spent.get(sid)||0, budget:base==null?null:budget, spent, n:ws.length,
+      left:base==null?null:budget-spent, over:base==null?0:Math.max(0,spent-budget)}); });
   return out;
 }); }
-/* structureel: in minstens 3 van de laatste 4 afgeronde weken meer dan 5% boven het (aangepaste) weekbudget */
-function structural(sid,wk){ const fw=firstBudgetWeek(); if(!fw) return null; let n=0, of=0, sum=0;
-  for(let j=1;j<=4;j++){ const pw=addWeeks(wk,-j); if(pw<fw) break; const r=weekPlan(pw).get(sid); if(!r||r.budget==null) continue; of++;
-    if(r.spent>r.budget*1.05&&r.spent-r.budget>25){ n++; sum+=r.spent-r.budget; } }
-  return (of>=3&&n>=3)?{n,of,avg:sum/n}:null; }
+/* structureel: in de laatste twee afgeronde periodes (zonder overlap) allebei meer dan 5% en €25 boven het budget */
+function structural(sid,wk){ const N=budgetWindow(), a=addWeeks(wk,-1), b=addWeeks(wk,-1-N), fw=firstBudgetWeek();
+  if(!fw||b<fw) return null; const ra=weekPlan(a).get(sid), rb=weekPlan(b).get(sid);
+  const ov=r=>r&&r.budget!=null&&r.n===N&&r.spent>r.budget*1.05&&r.spent-r.budget>25;
+  return ov(ra)&&ov(rb)?{a:ra.spent-ra.budget, b:rb.spent-rb.budget, N}:null; }
 function weekSupBudgets(wk,exclId){
-  const T=weekBudgetTotal(wk), sh=supShares(wk), plan=weekPlan(wk), days=new Set(fromStart(weekDates(wk)));
-  const spent=new Map(); let st=0;
-  S.orders.forEach(o=>{ if(days.has(o.date)&&o.id!==exclId){ spent.set(o.sid,(spent.get(o.sid)||0)+o.amount); st+=o.amount; } });
-  const rows=S.cfg.suppliers.filter(s=>{ const p=plan.get(s.id); return (!s.archived&&p&&p.base!=null&&p.base>0)||spent.has(s.id); }).map(s=>{
-    const p=plan.get(s.id)||{base:null,rec:0,recFrom:[],budget:null}, share=sh?(sh.shares.get(s.id)||0):null, sp=spent.get(s.id)||0;
-    return {s,share,base:p.base,rec:p.rec,recFrom:p.recFrom,budget:p.budget,spent:sp,left:p.budget==null?null:p.budget-sp,struct:structural(s.id,wk)}; }).sort((a,b)=>(b.base||0)-(a.base||0));
-  const recTot=rows.reduce((a,r)=>a+(r.rec||0),0);
-  return {wk,total:T,adj:T==null?null:Math.max(0,T-recTot),recTot,sh,rows,spent:st};
+  const cur=weekBase(wk), plan=weekPlan(wk), ws=cur.ok?windowWeeks(wk):[];
+  /* bij wijzigen telt de bestelling zelf niet mee */
+  const ex=exclId?S.orders.find(o=>o.id===exclId):null, wsDays=new Set(ws.flatMap(w=>fromStart(weekDates(w)))), wkDays=new Set(fromStart(weekDates(wk)));
+  const rows=S.cfg.suppliers.filter(s=>{ const p=plan.get(s.id); return (!s.archived&&p&&p.base!=null&&p.base>0)||(p&&p.spent>0)||(p&&p.weekSpent>0); }).map(s=>{
+    const p={...(plan.get(s.id)||{base:null,budget:null,spent:0,weekSpent:0,n:0})};
+    if(ex&&ex.sid===s.id){ if(wsDays.has(ex.date)) p.spent-=ex.amount; if(wkDays.has(ex.date)) p.weekSpent-=ex.amount; }
+    return {s, share:cur.sh?(cur.sh.shares.get(s.id)||0):null, base:p.base, budget:p.budget, spent:p.spent, weekSpent:p.weekSpent, n:p.n,
+      left:p.budget==null?null:p.budget-p.spent, struct:structural(s.id,wk)}; }).sort((a,b)=>(b.base||0)-(a.base||0));
+  let budgetAll=0, spentAll=0; ws.forEach(w=>{ const b=weekBase(w); budgetAll+=b.T; b.spent.forEach(v=>spentAll+=v); });
+  if(ex&&wsDays.has(ex.date)) spentAll-=ex.amount;
+  let weekSpent=0; cur.spent.forEach(v=>weekSpent+=v); if(ex&&wkDays.has(ex.date)) weekSpent-=ex.amount;
+  return {wk, total:cur.T, sh:cur.sh, weeks:ws, rows, budgetAll:ws.length?budgetAll:null, spentAll, weekSpent};
 }
+const winLabel=wb=>wb.weeks.length>1?'week '+weekNo(wb.weeks[0])+'–'+weekNo(wb.wk):'week '+weekNo(wb.wk);
 function budgetForecast(m){ return memo('bf'+m,()=>{
   const st=regStart(), f=monthForecast(m);
   if(!st||st<=m+'-01') return f;
@@ -946,7 +967,7 @@ function restView(){
 function noSuppliers(admin){ return `<div class="card empty"><h3>Nog geen leveranciers</h3><p class="muted">${admin?'Voeg hieronder je leveranciers toe.':'De beheerder heeft nog geen leveranciers ingesteld.'}</p>${admin?'':'<a class="btn" href="#beheer-leveranciers">Naar Beheer</a>'}</div>`; }
 function supStatusLine(s, m){
   if(S.ui.bview==='week'){ const wk=isoWeekKey(S.ui.form.date||todayYMD()), wb=weekSupBudgets(wk), r=wb.rows.find(x=>x.s.id===s.id);
-    if(r&&r.budget!=null) return {txt: r.left<0? eur0(-r.left)+' over weekbudget' : 'nog '+eur0(r.left)+' deze week', cls:r.left<0?'over':''};
+    if(r&&r.budget!=null) return {txt: r.left<0? eur0(-r.left)+' over budget' : 'nog '+eur0(r.left)+' ruimte', cls:r.left<0?'over':''};
     return {txt:'geen weekbudget', cls:''}; }
   const sp=spentIn(s.id,m), p=pace(s.id,m);
   return {txt: sp?eur0(sp)+' besteed in '+MONTHS[+m.slice(5)-1]:'nog niets in '+MONTHS[+m.slice(5)-1], cls:p&&p.ready&&p.ahead?'warn':''};
@@ -990,15 +1011,14 @@ function previewHTML(o, exclId){
   }
   if(!s) return h+`<p class="calm">Kies een leverancier en vul het bedrag in.</p>`;
   if(o.date){ const wk=isoWeekKey(o.date), wb=weekSupBudgets(wk,exclId), r=wb.rows.find(x=>x.s.id===s.id);
-    if(r&&r.budget!=null){ const left=r.left-amt, over=left<0;
-      h+=`<div class="calc ${over?'over':''}"><div class="h">Weekbudget ${esc(s.name)}, week ${weekNo(wk)}</div>
-        ${r.rec>0?`<span>Weekbudget</span><span class="n">${eur(r.base)}</span><span>Herstel week ${r.recFrom.join(' en ')}</span><span class="n">− ${eur(r.rec)}</span>`:''}
-        <span>Budget deze week</span><span class="n">${eur(r.budget)}</span>
+    if(r&&r.budget!=null){ const left=r.left-amt, over=left<0, per=winLabel(wb);
+      h+=`<div class="calc ${over?'over':''}"><div class="h">Budget ${esc(s.name)}, ${per}</div>
+        <span>Budget ${r.n>1?r.n+' weken':'deze week'}</span><span class="n">${eur(r.budget)}</span>
         <span>Al besteed</span><span class="n">${eur(r.spent)}</span>
         <span>Deze bestelling</span><span class="n">${amt?'− '+eur(amt):'–'}</span>
-        <span class="t">${over?'Over weekbudget':'Ruimte deze week'}</span><span class="t n ${over?'bad':''}">${eur(Math.abs(left))}</span></div>`;
-      if(over) h+=`<div class="notice">Met deze bestelling gaat ${esc(s.name)} ${eur(-left)} over het weekbudget van week ${weekNo(wk)}.${recoverWeeks()?` Dat bedrag gaat ${recoverWeeks()===1?'volgende week':'verdeeld over de '+recoverWeeks()+' weken erna'} van het budget van ${esc(s.name)} af.`:''}</div>`;
-      if(r.struct) h+=`<p class="calm">${esc(s.name)} ging ${r.struct.n} van de laatste ${r.struct.of} weken over het weekbudget, gemiddeld ${eur0(r.struct.avg)}.</p>`;
+        <span class="t">${over?'Over budget':'Ruimte'}</span><span class="t n ${over?'bad':''}">${eur(Math.abs(left))}</span></div>`;
+      if(over) h+=`<div class="notice">Met deze bestelling gaat ${esc(s.name)} ${eur(-left)} over het budget van ${per}.</div>`;
+      if(r.struct) h+=`<p class="calm">${esc(s.name)} ging de laatste twee periodes van ${r.struct.N} weken over het budget (${eur0(r.struct.b)} en ${eur0(r.struct.a)} te veel).</p>`;
     } }
   const calm=[];
   if(amt && m===mkey(todayYMD()) && o.date<=todayYMD()){
@@ -1050,46 +1070,45 @@ function personTable(m,pad1){
   <tr class="tot"><td${pl}>Totaal</td><td class="n">${ids.reduce((a,id)=>a+by.get(id).n,0)}</td><td class="n">${eur0(spentTotal(m))}</td></tr></tbody></table></div>`;
 }
 function weekAdminSection(){
-  const cur=isoWeekKey(todayYMD()), fw=firstBudgetWeek(), K=recoverWeeks();
+  const cur=isoWeekKey(todayYMD()), fw=firstBudgetWeek(), N=budgetWindow(), rate=totalRate(mkey(todayYMD()));
   const weeks=[]; for(let j=4;j>=1;j--){ const w=addWeeks(cur,-j); if(fw&&w>=fw) weeks.push(w); }
   const ids=new Set(); weeks.forEach(w=>weekPlan(w).forEach((r,sid)=>{ if(r.budget!=null) ids.add(sid); }));
-  const sups=S.cfg.suppliers.filter(s=>ids.has(s.id));
+  const sups=S.cfg.suppliers.filter(s=>ids.has(s.id)&&!s.archived);
   const cell=(w,sid)=>{ const r=weekPlan(w).get(sid); if(!r||r.budget==null) return '<td class="n muted">–</td>'; const d=r.spent-r.budget;
-    return `<td class="n nw ${d>0?'pos':''}" title="Budget ${eur(r.budget)}, besteed ${eur(r.spent)}">${d>0?'+':'−'}${eur0(Math.abs(d))}</td>`; };
-  return `<section class="section"><div class="secthead"><h3>Weekbudget per leverancier</h3>
-      <div><label class="f" for="recov" style="margin-top:0">Overschrijding herstellen in</label><select id="recov" class="inp sm" data-ch="recover">${[[0,'niet herstellen'],[1,'1 week'],[2,'2 weken'],[4,'4 weken']].map(([v,l])=>`<option value="${v}" ${K===v?'selected':''}>${l}</option>`).join('')}</select></div></div>
-    <p class="calm" style="margin-top:0">Het weekbudget is 35% van de weekprognose, verdeeld naar het aandeel van elke leverancier in de inkoop van de zes weken ervoor. Gaat een leverancier erover, dan gaat dat bedrag ${K?(K===1?'de week erna':'verdeeld over de '+K+' weken erna'):'niet'} van zijn budget af. Rood = meer besteed dan het budget van die week.</p>
-    ${weeks.length&&sups.length?`<div class="tw"><table><thead><tr><th>Leverancier</th>${weeks.map(w=>`<th class="n">Wk ${weekNo(w)}</th>`).join('')}<th></th></tr></thead><tbody>
+    return `<td class="n nw ${d>0?'pos':''}" title="Budget ${eur(r.budget)}, besteed ${eur(r.spent)} over ${r.n} ${r.n===1?'week':'weken'}">${d>0?'+':'−'}${eur0(Math.abs(d))}</td>`; };
+  return `<section class="section"><div class="secthead"><h3>Budget per leverancier</h3>
+      <div><label class="f" for="bwin" style="margin-top:0">Beoordelen over</label><select id="bwin" class="inp sm" data-ch="window">${[[1,'1 week'],[2,'2 weken'],[4,'4 weken'],[6,'6 weken']].map(([v,l])=>`<option value="${v}" ${N===v?'selected':''}>${l}</option>`).join('')}</select></div></div>
+    <p class="calm" style="margin-top:0">Het weekbudget is ${rate!=null?pctf(rate,2):'het inkooppercentage'} van de weekprognose, verdeeld naar het aandeel van elke leverancier in de inkoop van de zes weken ervoor. ${N>1?`Per leverancier telt de periode van ${N} weken samen: een grote levering of een factuur over meer weken wordt zo uitgemiddeld, en een overschrijding blijft meetellen zolang die week in de periode valt.`:'Elke week staat op zichzelf.'} In de tabel: verschil met het budget over de periode die in die week eindigt; rood = meer besteed dan het budget.</p>
+    ${weeks.length&&sups.length?`<div class="tw"><table><thead><tr><th>Leverancier</th>${weeks.map(w=>`<th class="n">t/m wk ${weekNo(w)}</th>`).join('')}<th></th></tr></thead><tbody>
     ${sups.map(s=>{ const st=structural(s.id,cur); return `<tr><td class="nw">${esc(s.name)}</td>${weeks.map(w=>cell(w,s.id)).join('')}<td>${st?`<span class="tag">structureel over</span>`:''}</td></tr>`; }).join('')}
     </tbody></table></div>`:'<p class="muted">Nog geen afgeronde weken met een weekbudget.</p>'}
   </section>`;
 }
 function bviewSeg(){ return `<div class="seg"><button data-act="bview" data-v="maand" aria-pressed="${S.ui.bview!=='week'}">Maand</button><button data-act="bview" data-v="week" aria-pressed="${S.ui.bview==='week'}">Week per leverancier</button></div>`; }
 function restWeekBudget(wk){
-  const wb=weekSupBudgets(wk), wf=S.prog[wk], T=wb.adj;
+  const wb=weekSupBudgets(wk), wf=S.prog[wk], N=budgetWindow(), per=winLabel(wb);
   const r0=totalRate(mkey(weekDates(wk)[3]));
   let notes='';
   if(wb.total==null) notes+=`<div class="notice">${typeof wf!=='number'?'Er is nog geen omzetprognose voor week '+weekNo(wk)+'.':'Er is nog geen inkooppercentage ingesteld voor deze week.'} Daardoor is er geen weekbudget.</div>`;
   else if(!wb.sh) notes+=`<div class="notice info">Er is nog te weinig inkoop van de weken ervoor om het budget over de leveranciers te verdelen (minimaal twee weken nodig).</div>`;
   const structs=wb.rows.filter(r=>r.struct);
-  if(structs.length) notes+=`<div class="notice" style="margin-bottom:.8rem">Structureel boven het weekbudget: ${structs.map(r=>`${esc(r.s.name)} (${r.struct.n} van ${r.struct.of} weken, gem. ${eur0(r.struct.avg)})`).join(', ')}.</div>`;
-  const over=T!=null&&wb.spent>T, frac=T?Math.min(1,wb.spent/T):(T===0?1:0);
-  const tot=T==null?'':`<article class="ticket bcard ${over?'over':''}"><div class="tk-h"><div class="tk-t"><h2>Weekbudget alle leveranciers</h2><span>${r0!=null?pctf(r0,2):''} van de weekprognose${typeof wf==='number'?' ('+eur0(wf)+')':''}</span></div>
-      <div class="tk-tot"><b class="${over?'bad':''}">${eur0(Math.abs(T-wb.spent))}</b><span>${over?'over budget':'ruimte deze week'}</span></div></div>
+  if(structs.length) notes+=`<div class="notice" style="margin-bottom:.8rem">Structureel boven het budget (twee periodes van ${N} weken op rij): ${structs.map(r=>esc(r.s.name)).join(', ')}.</div>`;
+  const T=wb.budgetAll, over=T!=null&&wb.spentAll>T, frac=T?Math.min(1,wb.spentAll/T):0;
+  const tot=T==null?'':`<article class="ticket bcard ${over?'over':''}"><div class="tk-h"><div class="tk-t"><h2>Alle leveranciers, ${per}</h2><span>${r0!=null?pctf(r0,2):''} van de weekprognose${typeof wf==='number'?', deze week '+eur0(wf):''}</span></div>
+      <div class="tk-tot"><b class="${over?'bad':''}">${eur0(Math.abs(T-wb.spentAll))}</b><span>${over?'over budget':'ruimte'}</span></div></div>
       <div class="tk-body"><div class="bar big"><i class="${over?'over':''}" style="width:${(frac*100).toFixed(1)}%"></i></div>
-      <div class="rows">${wb.recTot>0?`<span>Weekbudget</span><span class="n">${eur(wb.total)}</span><span>Herstel eerdere overschrijding</span><span class="n">− ${eur(wb.recTot)}</span>`:''}<span>Budget deze week</span><span class="n">${eur(T)}</span><span>Besteed</span><span class="n">${eur(wb.spent)}</span><span>${over?'Over budget':'Ruimte'}</span><span class="n" ${over?'style="color:var(--bad)"':''}>${eur(Math.abs(T-wb.spent))}</span></div></div></article>`;
+      <div class="rows"><span>Budget ${wb.weeks.length>1?wb.weeks.length+' weken':'deze week'}</span><span class="n">${eur(T)}</span><span>Besteed</span><span class="n">${eur(wb.spentAll)}</span>${wb.weeks.length>1?`<span>Waarvan deze week: budget</span><span class="n">${eur(wb.total)}</span><span>Waarvan deze week: besteed</span><span class="n">${eur(wb.weekSpent)}</span>`:''}</div></div></article>`;
   const cards=wb.rows.map(r=>{ if(r.budget==null) return `<article class="ticket bcard"><div class="tk-h"><div class="tk-t"><h2>${esc(r.s.name)}</h2><span>geen weekbudget</span></div><div class="tk-tot"><b class="muted">–</b><span>besteed ${eur0(r.spent)}</span></div></div></article>`;
     const o=r.left<0, fr=r.budget>0?Math.min(1,r.spent/r.budget):1, warn=!o&&r.struct;
     return `<article class="ticket bcard ${o?'over':warn?'warn':''}"><div class="tk-h"><div class="tk-t"><h2>${esc(r.s.name)}</h2><span>${pctf(r.share*100,0)} van de inkoop</span></div>
-      <div class="tk-tot"><b class="${o?'bad':''}">${eur0(Math.abs(r.left))}</b><span>${o?'over weekbudget':'ruimte'}</span></div></div>
-      ${r.struct?`<div class="strip">Structureel over budget: ${r.struct.n} van de laatste ${r.struct.of} weken, gemiddeld ${eur0(r.struct.avg)} te veel.</div>`:''}
+      <div class="tk-tot"><b class="${o?'bad':''}">${eur0(Math.abs(r.left))}</b><span>${o?'over budget':'ruimte'}</span></div></div>
+      ${r.struct?`<div class="strip">Structureel over budget: de laatste twee periodes van ${r.struct.N} weken ${eur0(r.struct.b)} en ${eur0(r.struct.a)} te veel.</div>`:''}
       <div class="tk-body"><div class="bar big"><i class="${o?'over':''}" style="width:${(fr*100).toFixed(1)}%"></i></div>
-      <div class="rows">${r.rec>0?`<span>Weekbudget</span><span class="n">${eur(r.base)}</span><span>Herstel week ${r.recFrom.join(' en ')}</span><span class="n">− ${eur(r.rec)}</span>`:''}<span>Budget deze week</span><span class="n">${eur(r.budget)}</span><span>Besteed</span><span class="n">${eur(r.spent)}</span></div></div></article>`; }).join('');
-  const K=recoverWeeks();
-  return `<div class="boardbar"><div class="ptitle"><h1>Week ${weekNo(wk)}</h1><span>${weekRange(wk)}: wat er per leverancier nog besteed kan worden</span></div>${bviewSeg()}</div>
+      <div class="rows"><span>Budget ${r.n>1?r.n+' weken':'deze week'}</span><span class="n">${eur(r.budget)}</span><span>Besteed</span><span class="n">${eur(r.spent)}</span>${r.n>1?`<span>Deze week</span><span class="n">${eur0(r.weekSpent)} van ${eur0(r.base)}</span>`:''}</div></div></article>`; }).join('');
+  return `<div class="boardbar"><div class="ptitle"><h1>Week ${weekNo(wk)}</h1><span>${weekRange(wk)}: ruimte per leverancier over ${per}</span></div>${bviewSeg()}</div>
     ${notes}${tot}
     ${wb.rows.length?`<div class="bgrid" style="margin-top:1rem">${cards}</div>`:''}
-    ${wb.sh?`<p class="calm" style="margin-top:.8rem">De verdeling volgt het aandeel van elke leverancier in de inkoop van week ${weekNo(wb.sh.weeks[0])} t/m ${weekNo(wb.sh.weeks[wb.sh.weeks.length-1])}, en past zich dus aan als de inkoop verschuift. ${K?`Gaat een leverancier over zijn weekbudget, dan gaat dat bedrag ${K===1?'de week erna':'verdeeld over de '+K+' weken erna'} van zijn budget af.`:''} Leveranciers die achteraf factureren, zoals de bakker, wijn en bier, zie je pas als de factuur erin staat. Het maandbudget blijft leidend.</p>`:''}`;
+    ${wb.sh?`<p class="calm" style="margin-top:.8rem">${N>1?`De ruimte telt ${N} weken samen (de lopende week en de weken ervoor): een grote levering of een factuur over twee weken wordt zo uitgemiddeld, en een overschrijding blijft meetellen zolang die week in de periode valt.`:'Elke week staat op zichzelf.'} De verdeling volgt het aandeel van elke leverancier in de inkoop van week ${weekNo(wb.sh.weeks[0])} t/m ${weekNo(wb.sh.weeks[wb.sh.weeks.length-1])}. Leveranciers die achteraf factureren, zoals de bakker, wijn en bier, zie je pas als de factuur erin staat. Het maandbudget blijft leidend.</p>`:''}`;
 }
 function restBudget(){
   const m=anchorMonth(), wk=anchorWeek(), f=monthForecast(m), b=totalBudget(m);
@@ -1237,7 +1256,7 @@ function restAdvice(){
     const wb=weekSupBudgets(isoWeekKey(d)), wr=wb.rows.find(r=>r.s.id===sid), val=a.rows.reduce((x,r)=>x+r.value,0);
     return `<div class="secthead" style="margin:.6rem 0 .4rem"><h3 style="font-family:var(--num);font-size:1.15rem;margin:0">Levering ${fmtDateL(d)}</h3><span class="calm">dekt t/m ${fmtDateL(a.H[a.H.length-1])}${snap?' · vastgelegd':''}</span></div>
       <div class="olist advlist">${a.rows.map(r=>advRowHTML(r,a,withStock)).join('')}</div>
-      ${val||(wr&&wr.budget!=null)?`<p class="calm" style="margin:.4rem 0 0">${val?'Geschatte waarde '+eur(val)+'. ':''}${wr&&wr.budget!=null?'Ruimte weekbudget '+esc(sup.name)+': '+eur(wr.left)+'.':''}</p>`:''}`; }).join('');
+      ${val||(wr&&wr.budget!=null)?`<p class="calm" style="margin:.4rem 0 0">${val?'Geschatte waarde '+eur(val)+'. ':''}${wr&&wr.budget!=null?'Ruimte budget '+esc(sup.name)+' ('+winLabel(wb)+'): '+eur(wr.left)+'.':''}</p>`:''}`; }).join('');
   return head+noProg+blocks+`<div class="row" style="margin-top:.8rem;align-items:center;gap:.6rem;flex-wrap:wrap"><button class="btn primary" data-act="advSaveWeek">Advies vastleggen</button><span class="calm">Wordt ook vastgelegd zodra je voorraad telt.</span></div>`+foot;
 }
 function advEvalSection(){
@@ -1289,10 +1308,10 @@ function parseMapText(t){ return String(t||'').split(/\n/).map(l=>l.trim()).filt
   const o={k,f}; if(loc) o.loc=loc; return o; }).filter(m=>m.k); }
 function mapLine(m){ return m.k+(m.loc?' @'+LOC_TAG_R[m.loc]:'')+(+m.f!==1?' = '+String(m.f).replace('.',','):''); }
 
-const ATABS=[['overzicht','Overzicht'],['prognose','Prognose'],['leveranciers','Leveranciers'],['bestellingen','Bestellingen'],['analyse','Analyse'],['producten','Producten'],['import','Import']];
+const ATABS=[['overzicht','Overzicht'],['prognose','Prognose'],['leveranciers','Leveranciers'],['bestellingen','Bestellingen'],['facturen','Facturen'],['analyse','Analyse'],['producten','Producten'],['import','Import']];
 function adminView(){
   const t=S.ui.atab;
-  const body={overzicht:aOverview,prognose:aForecast,leveranciers:aSuppliers,bestellingen:aOrders,analyse:aAnalysis,producten:aProducts,import:aImport}[t]();
+  const body={overzicht:aOverview,prognose:aForecast,leveranciers:aSuppliers,bestellingen:aOrders,facturen:aInvoices,analyse:aAnalysis,producten:aProducts,import:aImport}[t]();
   return `<div class="admin"><nav class="side" aria-label="Beheer"><div class="grp">Inkoopbudget</div>
     ${ATABS.map(([k,l])=>`<button data-act="atab" data-t="${k}" ${t===k?'aria-current="page"':''}>${l}</button>`).join('')}</nav>
     <main class="main" id="main">${body}</main></div>`;
@@ -1386,9 +1405,87 @@ function aOrders(){
     <div><label class="f" for="fpers">Persoon</label><select id="fpers" class="inp sm" data-ch="of" data-k="pid"><option value="">Iedereen</option>${S.cfg.people.map(p=>`<option value="${p.id}" ${of.pid===p.id?'selected':''}>${esc(p.name)}</option>`).join('')}</select></div>
   </div>
   <div class="tw card"><table><thead><tr><th>Datum</th><th>Leverancier</th><th>Persoon</th><th class="n">Bedrag ex btw</th><th>Ingevoerd</th><th></th></tr></thead><tbody>
-  ${shown.length?shown.map(o=>`<tr><td class="nw">${fmtDateL(o.date)}</td><td>${esc(supName(o.sid))}</td><td>${esc(personName(o.pid))}</td><td class="n">${eur(o.amount)}</td><td class="muted small nw">${o.createdAt?fmtDate(localYMD(o.createdAt))+' '+new Date(o.createdAt).toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit'}):''}${o.updatedAt?' <span class="tag grey">gewijzigd</span>':''}</td><td style="text-align:right"><button class="btn small" data-act="editOrder" data-id="${o.id}">Wijzigen</button></td></tr>`).join(''):`<tr><td colspan="6" class="muted">Geen bestellingen in deze selectie.</td></tr>`}
+  ${shown.length?shown.map(o=>`<tr><td class="nw">${fmtDateL(o.date)}</td><td>${esc(supName(o.sid))}</td><td>${esc(personName(o.pid))}${o.inv?` <span class="tag grey">${esc(o.inv)}</span>`:''}</td><td class="n">${eur(o.amount)}</td><td class="muted small nw">${o.createdAt?fmtDate(localYMD(o.createdAt))+' '+new Date(o.createdAt).toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit'}):''}${o.updatedAt?' <span class="tag grey">gewijzigd</span>':''}</td><td style="text-align:right"><button class="btn small" data-act="editOrder" data-id="${o.id}">Wijzigen</button></td></tr>`).join(''):`<tr><td colspan="6" class="muted">Geen bestellingen in deze selectie.</td></tr>`}
   ${list.length?`<tr class="tot"><td colspan="3">${list.length} bestelling${list.length===1?'':'en'}</td><td class="n">${eur(tot)}</td><td colspan="2"></td></tr>`:''}</tbody></table></div>
   ${list.length>shown.length?`<p class="calm">De nieuwste ${shown.length} worden getoond; het totaal telt alles mee. Verfijn de filters om oudere te zien.</p>`:''}`;
+}
+
+/* ---------- facturen van leveranciers die op factuur worden ingeboekt ---------- */
+const INV_PID='pfactuur', INV_WEEKS=12;
+function invPerson(){ return S.cfg.people.find(p=>p.id===INV_PID)||S.cfg.people.find(p=>normV(p.name)==='factuur'); }
+/* standaard: leveranciers waarvan minstens de helft van de invoer sinds de startdatum een factuur is */
+function invDefault(sid){ const st=regStart(), p=invPerson(); if(!p) return false; let n=0, f=0;
+  S.orders.forEach(o=>{ if(o.sid===sid&&(!st||o.date>=st)){ n++; if(o.pid===p.id) f++; } }); return n>0&&f/n>=0.5; }
+function isInvSup(s){ return s.inv!=null?s.inv:invDefault(s.id); }
+function invSkipped(sid,wk){ return ((S.cfg.invSkip||{})[sid]||[]).includes(wk); }
+function invWeeks(){ const cur=isoWeekKey(todayYMD()), st=regStart()||firstOrderDate(); if(!st) return [];
+  let w=isoWeekKey(st); const fromCap=addWeeks(cur,-INV_WEEKS); if(w<fromCap) w=fromCap;
+  const out=[]; for(; w<=cur; w=addWeeks(w,1)) out.push(w); return out; }
+function invGrid(){ return memo('invgrid',()=>{
+  const weeks=invWeeks(), cur=isoWeekKey(todayYMD()), sups=S.cfg.suppliers.filter(s=>!s.archived&&isInvSup(s)), set=new Set(weeks);
+  const by=new Map(); S.orders.forEach(o=>{ const w=isoWeekKey(o.date); if(!set.has(w)) return; const k=o.sid+'|'+w; const e=by.get(k)||{amount:0,n:0}; e.amount+=o.amount; e.n++; by.set(k,e); });
+  const rows=sups.map(s=>{ let first=null; S.orders.forEach(o=>{ if(o.sid===s.id&&(!first||o.date<first)) first=o.date; });
+    const fw=first?isoWeekKey(first):null;
+    const cells=weeks.map(w=>{ const e=by.get(s.id+'|'+w); if(e) return {w,st:'ok',...e}; if(w>=cur) return {w,st:'open'}; if(fw&&w<fw) return {w,st:'pre'}; if(invSkipped(s.id,w)) return {w,st:'skip'}; return {w,st:'miss'}; });
+    return {s, cells, miss:cells.filter(c=>c.st==='miss').length}; });
+  return {weeks, rows, cur};
+}); }
+function aInvoices(){
+  const g=invGrid(), all=S.cfg.suppliers.filter(s=>!s.archived), totMiss=g.rows.reduce((a,r)=>a+r.miss,0);
+  const pp=invPerson();
+  const recent=pp?S.orders.filter(o=>o.pid===pp.id).slice().sort((a,b)=>(b.createdAt||'')<(a.createdAt||'')?-1:1).slice(0,15):[];
+  const cell=(s,c)=>{
+    if(c.st==='ok') return `<td class="n nw" title="${c.n} ${c.n===1?'invoer':'invoeringen'}">${eur0(c.amount)}</td>`;
+    if(c.st==='miss') return `<td class="n"><button class="btn small" style="color:var(--warn);border-color:var(--warn)" data-act="invAdd" data-sid="${s.id}" data-wk="${c.w}" aria-label="Factuur ${esc(s.name)} week ${weekNo(c.w)} invoeren">ontbreekt</button></td>`;
+    if(c.st==='skip') return `<td class="n"><button class="btn link small" data-act="invUnskip" data-sid="${s.id}" data-wk="${c.w}" title="Gemarkeerd als geen levering. Klik om dat terug te draaien.">geen</button></td>`;
+    if(c.st==='open') return `<td class="n muted small">loopt</td>`;
+    return `<td class="n muted">·</td>`; };
+  return `<h2>Facturen</h2><p class="lead">Leveranciers die achteraf factureren worden hier op factuur ingeboekt. Het overzicht laat per week zien wat er staat en welke weken nog ontbreken, zodat je kunt nagaan of je die factuur al hebt.</p>
+  <div class="row" style="margin-bottom:1rem"><button class="btn primary" data-act="invAdd">Factuur invoeren</button>${g.rows.length?`<span class="calm">${totMiss?totMiss+' '+(totMiss===1?'week ontbreekt':'weken ontbreken')+' in totaal':'Geen ontbrekende weken'}</span>`:''}</div>
+  <section class="section"><h3>Ontbrekende weken</h3>
+    ${g.rows.length?`<div class="tw"><table><thead><tr><th>Leverancier</th>${g.weeks.map(w=>`<th class="n" title="${weekRange(w)}">wk ${weekNo(w)}</th>`).join('')}<th class="n">Mist</th></tr></thead><tbody>
+    ${g.rows.map(r=>`<tr><td class="nw">${esc(r.s.name)}</td>${r.cells.map(c=>cell(r.s,c)).join('')}<td class="n">${r.miss?`<span class="tag">${r.miss}</span>`:'<span class="tag ok">0</span>'}</td></tr>`).join('')}
+    </tbody></table></div>
+    <p class="calm">Een bedrag = wat er voor die week (op besteldatum of factuurdatum) is ingevoerd, ook als een medewerker het zelf heeft ingevoerd. "Ontbreekt": niets ingevoerd; klik om de factuur in te voeren of de week als "geen levering" te markeren. "Loopt": de lopende week. Getoond: de laatste ${INV_WEEKS} weken vanaf de startdatum.</p>`
+    :'<p class="muted">Nog geen leveranciers in dit overzicht. Zet ze hieronder aan.</p>'}
+  </section>
+  <section class="section"><h3>Leveranciers in dit overzicht</h3><p class="calm" style="margin-top:0">Zet aan welke leveranciers op factuur worden ingeboekt. Zonder keuze staat een leverancier aan als minstens de helft van de invoer een factuur is.</p>
+    <div class="chiplist">${all.map(s=>`<button class="vchip" data-act="invSup" data-id="${s.id}" aria-pressed="${isInvSup(s)}">${esc(s.name)}</button>`).join('')}</div></section>
+  <section class="section"><h3>Laatst ingevoerde facturen</h3>
+    ${recent.length?`<div class="tw"><table><thead><tr><th>Leverancier</th><th>Factuur</th><th>Datum</th><th class="n">Bedrag ex btw</th><th>Ingevoerd</th><th></th></tr></thead><tbody>
+    ${recent.map(o=>`<tr><td>${esc(supName(o.sid))}</td><td class="small">${esc(o.inv||'')}</td><td class="nw">${fmtDateL(o.date)} <span class="muted small">wk ${weekNo(isoWeekKey(o.date))}</span></td><td class="n">${eur(o.amount)}</td><td class="muted small nw">${o.createdAt?fmtDate(localYMD(o.createdAt)):''}</td><td style="text-align:right"><button class="btn small" data-act="editOrder" data-id="${o.id}">Wijzigen</button></td></tr>`).join('')}
+    </tbody></table></div>`:'<p class="muted">Nog geen facturen ingevoerd.</p>'}</section>`;
+}
+/* een factuur verdelen over de gekozen weken: gelijke delen, op de factuurdatum (als die in de week valt) of anders op de vrijdag van die week */
+function invParts(v){ const amt=parseAmount(v.amount), ws=(v.weeks||[]).slice().sort(); if(!(amt>0)||!ws.length||!v.date) return [];
+  const C=Math.round(amt*100), k=ws.length, base=Math.floor(C/k), rest=C-base*k, dw=isoWeekKey(v.date);
+  return ws.map((w,i)=>({w, date:w===dw?v.date:weekDates(w)[4], amount:(base+(i<rest?1:0))/100})); }
+function invDupes(v){ const out=[], nr=String(v.nr||'').trim(), amt=parseAmount(v.amount);
+  if(nr) S.orders.forEach(o=>{ if(o.sid===v.sid&&o.inv&&normV(o.inv)===normV(nr)) out.push(o); });
+  if(!out.length&&amt>0) S.orders.forEach(o=>{ if(o.sid===v.sid&&o.date===v.date&&Math.abs(o.amount-amt)<0.005) out.push(o); });
+  return out; }
+function invPreviewHTML(v){
+  const parts=invParts(v), d=invDupes(v), s=supById(v.sid);
+  let h='';
+  if(d.length) h+=`<div class="notice bad">Deze factuur lijkt er al te staan: ${d.map(o=>fmtDateL(o.date)+' '+eur(o.amount)+(o.inv?' ('+esc(o.inv)+')':'')).join(', ')}. Controleer dit voordat je opslaat.</div>`;
+  if(parts.length) h+=`<div class="calc"><div class="h">${s?esc(s.name):''}: ${parts.length===1?'één invoer':'verdeeld over '+parts.length+' weken'}</div>${parts.map(p=>`<span>Week ${weekNo(p.w)}, ${fmtDateL(p.date)}</span><span class="n">${eur(p.amount)}</span>`).join('')}</div>`;
+  else h+=`<p class="calm">Vul het bedrag in en kies de week of weken waarvoor de factuur geldt.</p>`;
+  return h; }
+function invWeekChoices(v){ const dw=v.date?isoWeekKey(v.date):isoWeekKey(todayYMD()); const out=[]; for(let j=7;j>=0;j--) out.push(addWeeks(dw,-j));
+  (v.weeks||[]).forEach(w=>{ if(!out.includes(w)) out.unshift(w); }); return out.sort(); }
+async function saveInvoice(){
+  const sh=S.ui.sheet, v=sh.v, parts=invParts(v);
+  if(!v.sid){ toast('Kies een leverancier.'); return; }
+  if(!parts.length){ toast('Vul het bedrag in en kies minstens één week.'); return; }
+  if(parts.some(p=>{ const y=+p.date.slice(0,4); return y<S.years[0]||y>S.years[S.years.length-1]; })){ toast('Kies een datum binnen '+S.years[0]+' t/m '+S.years[S.years.length-1]+'.'); return; }
+  if(invDupes(v).length&&!v.confirmDup){ v.confirmDup=true; toast('Deze factuur lijkt er al te staan. Klik nogmaals op opslaan om hem toch in te voeren.'); bump(); return; }
+  let p=invPerson();
+  if(!p){ const ok=await saveCfg(c=>{ c.people.push({id:INV_PID,name:'Factuur',archived:true}); }); if(!ok) return; p=invPerson(); }
+  const nr=String(v.nr||'').trim(), sname=supName(v.sid), tot=parseAmount(v.amount);
+  S.ui.sheet=null; bump();
+  let n=0; for(const x of parts){ if(await saveOrder({id:newId('o'), sid:v.sid, pid:p.id, amount:x.amount, date:x.date, createdAt:new Date().toISOString(), dev:devId(), inv:nr||undefined})) n++; }
+  if(n===parts.length) toast(`Factuur ${sname} ${eur(tot)} ingeboekt${parts.length>1?' over '+parts.length+' weken':''}`);
+  else toast(`Let op: ${n} van ${parts.length} delen opgeslagen. Controleer de factuur bij Bestellingen.`);
 }
 
 /* ---------- grafiek ---------- */
@@ -1689,6 +1786,19 @@ function sheetView(){
       <label class="switch"><input type="checkbox" data-sv="active" ${v.active?'checked':''}> Meenemen in het besteladvies</label>
       <div class="row" style="margin-top:1rem"><button class="btn primary" data-act="saveProd">Opslaan</button>${ex?(v.confirm?`<button class="btn danger" data-act="delProd">Ja, verwijderen</button>`:`<button class="btn danger" data-act="askDel">Verwijderen</button>`):''}</div>`;
   }
+  else if(sh.type==='inv'){
+    const sups=S.cfg.suppliers.filter(s=>!s.archived||s.id===v.sid).slice().sort((a,b)=>(isInvSup(b)-isInvSup(a))||a.name.localeCompare(b.name,'nl'));
+    const one=(v.weeks||[]).length===1?v.weeks[0]:null, canSkip=one&&one<isoWeekKey(todayYMD())&&!S.orders.some(o=>o.sid===v.sid&&isoWeekKey(o.date)===one);
+    h=`<h2>Factuur invoeren</h2><p class="muted">Wordt ingeboekt onder "Factuur", bedragen exclusief btw.</p>
+      <label class="f" for="si-sup">Leverancier</label><select id="si-sup" class="inp" data-sv="sid">${sups.map(s=>`<option value="${s.id}" ${s.id===v.sid?'selected':''}>${esc(s.name)}</option>`).join('')}</select>
+      <div class="grid2" style="gap:.6rem"><div><label class="f" for="si-nr">Factuurnummer (optioneel)</label><input id="si-nr" class="inp" data-sv="nr" data-fid="si-nr" value="${esc(v.nr)}" autocomplete="off"></div>
+      <div><label class="f" for="si-d">Factuurdatum</label><input id="si-d" type="date" class="inp" data-sv="date" data-fid="si-d" value="${esc(v.date)}" min="${S.years[0]}-01-01" max="${S.years[S.years.length-1]}-12-31"></div></div>
+      <label class="f" for="si-a">Bedrag ex btw (totaal van de factuur)</label><input id="si-a" class="inp numi" inputmode="decimal" data-sv="amount" data-fid="si-a" value="${esc(v.amount)}" placeholder="0,00">
+      <label class="f">Geldt voor week</label><div class="chips" style="flex-wrap:wrap">${invWeekChoices(v).map(w=>`<button data-act="invWeek" data-wk="${w}" aria-pressed="${(v.weeks||[]).includes(w)}" title="${weekRange(w)}">wk ${weekNo(w)}</button>`).join('')}</div>
+      <p class="calm">Een factuur over meer weken (bijvoorbeeld "weken 45 & 46"): kies die weken, dan wordt het bedrag gelijk verdeeld.</p>
+      <div class="preview" id="invpreview">${invPreviewHTML(v)}</div>
+      <div class="row" style="margin-top:1rem"><button class="btn primary" data-act="saveInv">${v.confirmDup?'Toch opslaan':'Factuur opslaan'}</button>${canSkip?`<button class="btn" data-act="invSkip">Geen levering in week ${weekNo(one)}</button>`:''}</div>`;
+  }
   else if(sh.type==='person'){
     const p=sh.id?personById(sh.id):null;
     h=`<h2>${p?'Naam wijzigen':'Naam toevoegen'}</h2><label class="f" for="sp-n">Naam</label><input id="sp-n" class="inp" data-sv="name" data-fid="sp-n" value="${esc(v.name)}">
@@ -1749,6 +1859,18 @@ document.addEventListener('click', async ev=>{
       await saveCat(c=>{ const i=c.products.findIndex(x=>x.id===id); if(i>=0) c.products[i]=prod; else c.products.push(prod); }); u.sheet=null; toast('Product opgeslagen'); break; }
     case 'delProd': await saveCat(c=>{ c.products=c.products.filter(x=>x.id!==sh.id); }); u.sheet=null; toast('Product verwijderd'); break;
     case 'editOrder': openSheet('order', el.dataset.id); return;
+    case 'invAdd':{ const wk=el.dataset.wk||null, sid=el.dataset.sid||(invGrid().rows[0]||{s:{}}).s.id||(S.cfg.suppliers.find(s=>!s.archived)||{}).id;
+      let date=todayYMD(); if(wk){ date=weekDates(wk)[5]; if(date>todayYMD()) date=todayYMD(); }
+      u.sheet={type:'inv', id:null, v:{sid, nr:'', date, amount:'', weeks:[wk||isoWeekKey(date)], auto:!wk}}; break; }
+    case 'invWeek':{ const v=sh.v, w=el.dataset.wk; v.weeks=(v.weeks||[]).includes(w)?v.weeks.filter(x=>x!==w):[...(v.weeks||[]),w].sort(); v.confirmDup=false; v.auto=false; break; }
+    case 'saveInv': await saveInvoice(); return;
+    case 'invSkip':{ const v=sh.v, w=v.weeks[0], sid=v.sid; u.sheet=null;
+      await saveCfg(c=>{ c.invSkip=c.invSkip||{}; const a=c.invSkip[sid]||(c.invSkip[sid]=[]); if(!a.includes(w)) a.push(w); });
+      toast(`${supName(sid)} week ${weekNo(w)} gemarkeerd als geen levering`); return; }
+    case 'invUnskip':{ const sid=el.dataset.sid, w=el.dataset.wk;
+      await saveCfg(c=>{ c.invSkip=c.invSkip||{}; c.invSkip[sid]=(c.invSkip[sid]||[]).filter(x=>x!==w); if(!c.invSkip[sid].length) delete c.invSkip[sid]; });
+      toast(`${supName(sid)} week ${weekNo(w)} staat weer als ontbrekend`); return; }
+    case 'invSup':{ const id=el.dataset.id, s0=supById(id), on=!isInvSup(s0); await saveCfg(c=>{ const x=c.suppliers.find(y=>y.id===id); if(x) x.inv=on; }); return; }
     case 'askDel': sh.v.confirm=true; break;
     case 'delOrder':{ const o=S.orders.find(x=>x.id===sh.id); u.sheet=null; bump(); if(o&&await delDoc(orderPath(o))) toast('Bestelling verwijderd'); return; }
     case 'saveEdit':{ const o=S.orders.find(x=>x.id===sh.id); const v=sh.v, amt=parseAmount(v.amount); if(!o||!(amt>0)||!v.date) return;
@@ -1791,6 +1913,7 @@ document.addEventListener('input', ev=>{
     const b=document.querySelector('[data-act="saveOrder"]'); if(b) b.disabled=!(myPid()&&f.sid&&parseAmount(f.amount)>0&&f.date); }
   if(el.dataset.sv){
     if(S.ui.sheet&&el.closest('.sheet')){ S.ui.sheet.v[el.dataset.sv]=el.type==='checkbox'?el.checked:el.value;
+      if(S.ui.sheet.type==='inv'){ const p=document.getElementById('invpreview'); if(p) p.innerHTML=invPreviewHTML(S.ui.sheet.v); }
       if(S.ui.sheet.type==='order'){ const v=S.ui.sheet.v, p=document.getElementById('sheetpreview'); if(p) p.innerHTML=previewHTML({sid:v.sid,pid:v.pid,amount:parseAmount(v.amount),date:v.date},S.ui.sheet.id);
         const b=document.querySelector('[data-act="saveEdit"]'); if(b) b.disabled=!(parseAmount(v.amount)>0&&v.date); } }
     else S.ui.imp[el.dataset.sv]=el.value;
@@ -1802,7 +1925,12 @@ document.addEventListener('keydown', ev=>{
 });
 document.addEventListener('change', async ev=>{
   const el=ev.target, k=el.dataset.ch, u=S.ui;
-  if(el.dataset.sv && u.sheet && el.closest('.sheet')){ u.sheet.v[el.dataset.sv]=el.type==='checkbox'?el.checked:el.value; delete el.dataset.dirty; bump(); return; }
+  if(el.dataset.sv && u.sheet && el.closest('.sheet')){ const key=el.dataset.sv, v=u.sheet.v, old=v[key];
+    v[key]=el.type==='checkbox'?el.checked:el.value; delete el.dataset.dirty;
+    if(u.sheet.type==='inv'){ v.confirmDup=false;
+      /* week volgt de factuurdatum zolang die niet zelf is gekozen */
+      if(key==='date'&&v.auto&&el.value) v.weeks=[isoWeekKey(el.value)]; }
+    bump(); return; }
   if(!k) return;
   delete el.dataset.dirty;
   switch(k){
@@ -1818,6 +1946,7 @@ document.addEventListener('change', async ev=>{
       const cur=JSON.parse(JSON.stringify(((S.stock||{})[sid])||{counts:{}})); cur.counts=cur.counts||{};
       if(q==null) delete cur.counts[pid]; else cur.counts[pid]={q,at:new Date().toISOString()};
       S.stock={...S.stock,[sid]:cur}; S.ver++; bump(); await setDoc('voorraad/'+sid,cur); await saveAdvSnap(sid,stockDelivery(sid),'telling'); return; }
+    case 'window': await saveCfg(c=>{ c.window=+el.value; }); toast(+el.value===1?'Budget per leverancier: elke week apart':'Budget per leverancier over '+el.value+' weken'); return;
     case 'recover': await saveCfg(c=>{ c.recover=+el.value; }); toast(+el.value?'Overschrijdingen worden hersteld in '+el.value+(el.value==='1'?' week':' weken'):'Overschrijdingen worden niet meer hersteld'); return;
     case 'regstart': await saveCfg(c=>{ c.start=el.value||null; }); toast(el.value?'Budget telt vanaf '+fmtDate(el.value)+' '+el.value.slice(0,4):'Startdatum gewist'); return;
     case 'inclOut': u.imp.inclOut=el.checked; break;
@@ -1860,7 +1989,7 @@ function subscribe(){
   st.collection('omzet').onSnapshot(q=>{ const o={}; q.docs.forEach(d=>{ o[d.id]=d.data(); }); S.omzetRaw=o; deriveOmzet(); S.ready.omzet=true; bump(); }, subErr);
   const y=+todayYMD().slice(0,4); S.years=[y-2,y-1,y,y+1]; const pending=new Set(S.years);
   S.years.forEach(yy=>st.collection(`bestellingen/${yy}/items`).onSnapshot(q=>{
-    S.oby[yy]=q.docs.map(d=>{ const x=d.data()||{}; return {sid:x.sid, pid:x.pid, amount:+x.amount||0, date:x.date, createdAt:x.createdAt, updatedAt:x.updatedAt, dev:x.dev, id:d.id}; }).filter(o=>o.date&&o.sid);
+    S.oby[yy]=q.docs.map(d=>{ const x=d.data()||{}; return {sid:x.sid, pid:x.pid, amount:+x.amount||0, date:x.date, createdAt:x.createdAt, updatedAt:x.updatedAt, dev:x.dev, inv:x.inv, id:d.id}; }).filter(o=>o.date&&o.sid);
     rebuildOrders(); pending.delete(yy); if(!pending.size) S.ready.orders=true; bump(); }, subErr));
 }
 async function init(){

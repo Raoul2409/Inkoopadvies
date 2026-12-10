@@ -209,6 +209,9 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'server' });
 });
 
+/* PDF-lezer voor het inlezen van facturen, meegeleverd vanuit npm (geen externe CDN nodig) */
+app.use('/vendor/pdfjs', express.static(path.join(path.dirname(require.resolve('pdfjs-dist/package.json')), 'build'), { maxAge: '30d', immutable: true }));
+
 /* ---------- de app zelf ---------- */
 app.use(express.static(path.join(__dirname, 'public'), {
   setHeaders(res, file) { if (file.endsWith('.html')) res.set('Cache-Control', 'no-cache'); }

@@ -1410,6 +1410,91 @@ function aOrders(){
   ${list.length>shown.length?`<p class="calm">De nieuwste ${shown.length} worden getoond; het totaal telt alles mee. Verfijn de filters om oudere te zien.</p>`:''}`;
 }
 
+/*INVPARSE-START*/
+/* PDF-factuur herkennen: leverancier, factuurnummer, factuurdatum, bedrag ex btw en de week of weken.
+   Bedrag: "te betalen − btw" en een vermeld bedrag ex btw worden naast elkaar gelegd; komen ze overeen, dan is het zeker. */
+const INV_AMT=/-?\d{1,3}(?:\.\d{3})+,\d{2,3}|-?\d+,\d{2,3}/g;
+function invAmounts(line){ return (String(line).match(INV_AMT)||[]).map(a=>Math.round(parseNum(a)*100)/100); }
+function invLastAmt(line){ const a=invAmounts(line); return a.length?a[a.length-1]:null; }
+function invDate(d,m,y){ y=+y; if(y<100) y+=2000; d=+d; m=+m; if(m<1||m>12||d<1||d>31) return null; return y+'-'+pad(m)+'-'+pad(d); }
+function parseInvoice(lines, sups){
+  const L=lines.map(l=>String(l).replace(/\s+/g,' ').trim()).filter(Boolean), text=L.join('\n');
+  const flat=normV(text).replace(/[^a-z0-9]/g,'');
+  const r={sid:null, nr:'', date:null, amount:null, weeks:[], sure:false, notes:[]};
+  /* leverancier: naam (zonder spaties) komt voor in de tekst of het e-mailadres; langste naam wint */
+  let best=null; (sups||[]).forEach(s=>{ const k=normV(s.name).replace(/[^a-z0-9]/g,''); if(k.length>=4&&flat.includes(k)&&(!best||k.length>best.k.length)) best={id:s.id,k}; });
+  if(best) r.sid=best.id; else r.notes.push('Leverancier niet herkend.');
+  /* factuurnummer */
+  const nrRe=/f\s?actuur\s?(?:nummer|nr\.?|no\.?)\s*[:.]?\s*([A-Za-z0-9][A-Za-z0-9 \-–\/.]{0,24})/i;
+  for(const l of L){ const m=l.match(nrRe); if(m){ let v=m[1].split(/\s{2,}| (?=[A-Za-z]{3,})/)[0].trim(); v=v.replace(/\s*[–-]\s*/g,'-').replace(/\s+/g,''); if(/\d/.test(v)){ r.nr=v; break; } } }
+  /* factuurdatum: eerst "factuurdatum", dan "datum", dan de eerste datum in de tekst */
+  const dRe=/(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2,4})/;
+  const findDate=re=>{ for(const l of L){ const m=l.match(re); if(m){ const d=(l.slice(m.index).match(dRe)); if(d){ const x=invDate(d[1],d[2],d[3]); if(x) return x; } } } return null; };
+  r.date=findDate(/f\s?actuur\s?datum/i)||findDate(/(^|\s)d\s?atum\b/i)||findDate(dRe);
+  if(!r.date) r.notes.push('Factuurdatum niet gevonden.');
+  /* bedrag ex btw */
+  const low=L.map(l=>normV(l));
+  let vat=null, incl=null; const excl=[];
+  low.forEach((l,i)=>{ if(/btw\s?bedrag\s?totaal|totaal\s?btw/.test(l)) vat=invLastAmt(L[i]); });
+  if(vat==null){ let s=0, any=false; low.forEach((l,i)=>{ if(l.includes('=')) return; if(/\d+([.,]\d+)?\s?%\s?btw|btw\s?\d+([.,]\d+)?\s?%/.test(l)){ const a=invLastAmt(L[i]); if(a!=null){ s+=a; any=true; } } }); if(any) vat=Math.round(s*100)/100; }
+  low.forEach((l,i)=>{ if(/te betalen/.test(l)){ const a=invLastAmt(L[i]); if(a!=null) incl=a; } });
+  if(incl==null){ let lastTot=null; low.forEach((l,i)=>{ if(/^totaal\b/.test(l)&&!/btw/.test(l)){ const a=invLastAmt(L[i]); if(a!=null) lastTot=a; } }); incl=lastTot; }
+  low.forEach((l,i)=>{ if(/bruto|retour artikel|per stuk/.test(l)) return;
+    if(/excl|totaal na retour|^subtotaal|^netto/.test(l)){ const a=invLastAmt(L[i]); if(a!=null) excl.push(a); } });
+  /* Titia e.d.: een regel "Totaal" direct boven een btw-regel */
+  low.forEach((l,i)=>{ if(/^totaal\b/.test(l)&&i+1<low.length&&/btw/.test(low[i+1])){ const a=invLastAmt(L[i]); if(a!=null) excl.push(a); } });
+  const B=(incl!=null&&vat!=null)?Math.round((incl-vat)*100)/100:null, A=excl.length?excl[excl.length-1]:null;
+  if(B!=null&&excl.some(x=>Math.abs(x-B)<0.02)){ r.amount=B; r.sure=true; }
+  else if(B!=null){ r.amount=B; r.notes.push('Bedrag berekend als te betalen min btw; controleer het.'); }
+  else if(A!=null){ r.amount=A; r.notes.push('Bedrag ex btw gevonden, maar niet kunnen narekenen; controleer het.'); }
+  else r.notes.push('Bedrag ex btw niet gevonden.');
+  /* weken */
+  const ref=r.date||todayYMD(), refY=+ref.slice(0,4), refW=isoWeekKey(ref);
+  const wk=n=>{ let k=refY+'-W'+pad(n); if(k>refW) k=(refY-1)+'-W'+pad(n); return k; };
+  let m=text.match(/week\s*(\d{1,2})\s*-\s*(\d{4})/i);
+  if(m) r.weeks=[m[2]+'-W'+pad(+m[1])];
+  if(!r.weeks.length&&(m=text.match(/weken?\s+(\d{1,2}(?:\s*(?:&|en|,|t\/m|tm|-)\s*\d{1,2})*)/i))){
+    const parts=m[1].split(/\s*(&|en|,)\s*/).filter(x=>/\d/.test(x)), out=[];
+    parts.forEach(p=>{ const rg=p.match(/(\d{1,2})\s*(?:t\/m|tm|-)\s*(\d{1,2})/); if(rg){ for(let n=+rg[1];n<=+rg[2]&&out.length<10;n++) out.push(wk(n)); } else out.push(wk(+p)); });
+    r.weeks=[...new Set(out)].sort(); }
+  if(!r.weeks.length&&(m=text.match(/geleverd\s*op\s*((?:\d{1,2}[-\/]\d{1,2}(?:[-\/]\d{2,4})?(?:\s*(?:en|,|&)\s*)?)+)/i))){
+    const ds=[...m[1].matchAll(/(\d{1,2})[-\/](\d{1,2})(?:[-\/](\d{2,4}))?/g)].map(x=>{ let y=x[3]||refY; if(!x[3]&&+x[2]>+ref.slice(5,7)) y=refY-1; return invDate(x[1],x[2],y); }).filter(Boolean);
+    r.weeks=[...new Set(ds.map(isoWeekKey))].sort(); }
+  if(!r.weeks.length&&r.date) r.weeks=[isoWeekKey(r.date)];
+  return r;
+}
+/*INVPARSE-END*/
+
+/* PDF lezen met pdf.js (meegeleverd door de eigen server onder /vendor/pdfjs) */
+let PDFJSp=null;
+function loadPdfjs(){ if(window.pdfjsLib) return Promise.resolve(window.pdfjsLib); if(PDFJSp) return PDFJSp;
+  PDFJSp=new Promise((res,rej)=>{ const sc=document.createElement('script'); sc.src='vendor/pdfjs/pdf.min.js';
+    sc.onload=()=>{ window.pdfjsLib.GlobalWorkerOptions.workerSrc='vendor/pdfjs/pdf.worker.min.js'; res(window.pdfjsLib); };
+    sc.onerror=()=>{ PDFJSp=null; rej(new Error('pdfjs')); }; document.head.appendChild(sc); }); return PDFJSp; }
+/* tekst per regel opbouwen: stukjes met (bijna) dezelfde hoogte op de pagina vormen één regel */
+async function pdfLines(buf){ const lib=await loadPdfjs(); const doc=await lib.getDocument({data:buf, isEvalSupported:false}).promise; const lines=[];
+  for(let p=1;p<=Math.min(doc.numPages,4);p++){ const tc=await (await doc.getPage(p)).getTextContent(); const rows=[];
+    tc.items.forEach(it=>{ if(!it.str||!it.str.trim()) return; const y=it.transform[5], x=it.transform[4];
+      let r=rows.find(r=>Math.abs(r.y-y)<3); if(!r){ r={y,items:[]}; rows.push(r); } r.items.push({x,s:it.str,w:it.width||0}); });
+    rows.sort((a,b)=>b.y-a.y).forEach(r=>{ r.items.sort((a,b)=>a.x-b.x); let out='', end=null;
+      r.items.forEach(it=>{ if(end!=null) out+=(it.x-end>8?'   ':' '); out+=it.s.trim(); end=it.x+it.w; }); lines.push(out.replace(/\s+$/,'')); }); }
+  return lines; }
+/* wachtrij van geüploade PDF's: één voor één controleren en opslaan */
+const INVQ={items:[], busy:false};
+async function readInvoicePdfs(files){
+  const list=[...files].filter(f=>/\.pdf$/i.test(f.name)||f.type==='application/pdf'); if(!list.length){ toast('Kies een of meer PDF-bestanden.'); return; }
+  INVQ.busy=true; bump();
+  for(const f of list){ const it={file:f.name, status:'wacht', r:null, err:null};
+    try{ const L=await pdfLines(new Uint8Array(await f.arrayBuffer())); it.r=parseInvoice(L, S.cfg.suppliers.filter(s=>!s.archived));
+      if(!L.join('').trim()) it.err='Geen tekst in deze PDF (waarschijnlijk een scan). Voer deze factuur met de hand in.'; }
+    catch(e){ it.err=/pdfjs/.test(e&&e.message)?'De PDF-lezer kon niet worden geladen. Probeer het opnieuw.':'Deze PDF kon niet worden gelezen.'; }
+    if(it.err) it.status='fout'; INVQ.items.push(it); }
+  INVQ.busy=false; invNext();
+}
+function invNext(){ const i=INVQ.items.findIndex(x=>x.status==='wacht'); if(i<0){ bump(); return; } invOpen(i); }
+function invOpen(i){ const it=INVQ.items[i], r=it.r||{}; it.status='wacht';
+  S.ui.sheet={type:'inv', id:null, v:{sid:r.sid||(S.cfg.suppliers.find(s=>!s.archived)||{}).id, nr:r.nr||'', date:r.date||todayYMD(), amount:r.amount!=null?numIn(r.amount):'', weeks:(r.weeks&&r.weeks.length)?r.weeks:[isoWeekKey(r.date||todayYMD())], auto:false, qi:i}};
+  bump(); }
 /* ---------- facturen van leveranciers die op factuur worden ingeboekt ---------- */
 const INV_PID='pfactuur', INV_WEEKS=12;
 function invPerson(){ return S.cfg.people.find(p=>p.id===INV_PID)||S.cfg.people.find(p=>normV(p.name)==='factuur'); }
@@ -1442,6 +1527,16 @@ function aInvoices(){
     return `<td class="n muted">·</td>`; };
   return `<h2>Facturen</h2><p class="lead">Leveranciers die achteraf factureren worden hier op factuur ingeboekt. Het overzicht laat per week zien wat er staat en welke weken nog ontbreken, zodat je kunt nagaan of je die factuur al hebt.</p>
   <div class="row" style="margin-bottom:1rem"><button class="btn primary" data-act="invAdd">Factuur invoeren</button>${g.rows.length?`<span class="calm">${totMiss?totMiss+' '+(totMiss===1?'week ontbreekt':'weken ontbreken')+' in totaal':'Geen ontbrekende weken'}</span>`:''}</div>
+  <section class="section"><h3>PDF-facturen uploaden</h3>
+    <div class="drop" data-dropinv><p style="margin-top:0">Sleep een of meer PDF-facturen hierheen</p><label class="btn primary">PDF kiezen<input type="file" accept=".pdf,application/pdf" multiple data-ch="invPdf" hidden></label>
+      <p class="calm" style="margin-bottom:0">Leverancier, factuurnummer, datum, bedrag ex btw en week worden uit de PDF gelezen. Je controleert elke factuur voordat hij wordt opgeslagen.</p></div>
+    ${INVQ.busy?'<p class="muted">PDF\'s lezen…</p>':''}
+    ${INVQ.items.length?`<div class="tw" style="margin-top:.8rem"><table><thead><tr><th>Bestand</th><th>Leverancier</th><th>Factuur</th><th class="n">Bedrag</th><th>Status</th></tr></thead><tbody>
+      ${INVQ.items.map((it,i)=>`<tr><td class="small">${esc(it.file)}</td><td>${it.r&&it.r.sid?esc(supName(it.r.sid)):'–'}</td><td class="small">${it.r?esc(it.r.nr||''):''}</td><td class="n">${it.r&&it.r.amount!=null?eur(it.r.amount):'–'}</td>
+        <td>${it.status==='ingeboekt'?'<span class="tag ok">ingeboekt</span>':it.status==='fout'?`<span class="tag bad" title="${esc(it.err)}">niet gelezen</span>`:it.status==='overgeslagen'?'<span class="tag grey">overgeslagen</span>':it.status==='deels'?'<span class="tag bad">deels</span>':`<button class="btn small" data-act="invOpenQ" data-i="${i}">Controleren</button>`}</td></tr>`).join('')}
+      </tbody></table></div>${INVQ.items.some(x=>x.status==='fout')?`<p class="calm">${INVQ.items.filter(x=>x.status==='fout').map(x=>esc(x.file)+': '+esc(x.err)).join('<br>')}</p>`:''}
+      <div class="row" style="margin-top:.4rem"><button class="btn small" data-act="invClearQ">Lijst leegmaken</button></div>`:''}
+  </section>
   <section class="section"><h3>Ontbrekende weken</h3>
     ${g.rows.length?`<div class="tw"><table><thead><tr><th>Leverancier</th>${g.weeks.map(w=>`<th class="n" title="${weekRange(w)}">wk ${weekNo(w)}</th>`).join('')}<th class="n">Mist</th></tr></thead><tbody>
     ${g.rows.map(r=>`<tr><td class="nw">${esc(r.s.name)}</td>${r.cells.map(c=>cell(r.s,c)).join('')}<td class="n">${r.miss?`<span class="tag">${r.miss}</span>`:'<span class="tag ok">0</span>'}</td></tr>`).join('')}
@@ -1460,9 +1555,14 @@ function aInvoices(){
 function invParts(v){ const amt=parseAmount(v.amount), ws=(v.weeks||[]).slice().sort(); if(!(amt>0)||!ws.length||!v.date) return [];
   const C=Math.round(amt*100), k=ws.length, base=Math.floor(C/k), rest=C-base*k, dw=isoWeekKey(v.date);
   return ws.map((w,i)=>({w, date:w===dw?v.date:weekDates(w)[4], amount:(base+(i<rest?1:0))/100})); }
-function invDupes(v){ const out=[], nr=String(v.nr||'').trim(), amt=parseAmount(v.amount);
+function invDupes(v){ const out=[], nr=String(v.nr||'').trim(), amt=parseAmount(v.amount), ws=new Set(v.weeks||[]);
   if(nr) S.orders.forEach(o=>{ if(o.sid===v.sid&&o.inv&&normV(o.inv)===normV(nr)) out.push(o); });
-  if(!out.length&&amt>0) S.orders.forEach(o=>{ if(o.sid===v.sid&&o.date===v.date&&Math.abs(o.amount-amt)<0.005) out.push(o); });
+  if(out.length||!(amt>0)) return out;
+  /* hetzelfde totaalbedrag op de factuurdatum of in een van de gekozen weken */
+  S.orders.forEach(o=>{ if(o.sid===v.sid&&Math.abs(o.amount-amt)<0.02&&(o.date===v.date||ws.has(isoWeekKey(o.date)))) out.push(o); });
+  if(out.length) return out;
+  /* of al verdeeld ingevoerd: elk deel staat er al in dezelfde week */
+  const parts=invParts(v); if(parts.length>1){ const hit=parts.map(p=>S.orders.find(o=>o.sid===v.sid&&isoWeekKey(o.date)===p.w&&Math.abs(o.amount-p.amount)<0.02)); if(hit.every(Boolean)) return hit; }
   return out; }
 function invPreviewHTML(v){
   const parts=invParts(v), d=invDupes(v), s=supById(v.sid);
@@ -1473,6 +1573,20 @@ function invPreviewHTML(v){
   return h; }
 function invWeekChoices(v){ const dw=v.date?isoWeekKey(v.date):isoWeekKey(todayYMD()); const out=[]; for(let j=7;j>=0;j--) out.push(addWeeks(dw,-j));
   (v.weeks||[]).forEach(w=>{ if(!out.includes(w)) out.unshift(w); }); return out.sort(); }
+/* leverancier A samenvoegen met B: bestellingen, producten, leverdagen (als B die nog niet heeft) en voorraad naar B; A archiveren */
+async function mergeSuppliers(a,b){
+  const A=supName(a), Bn=supName(b), orders=S.orders.filter(o=>o.sid===a);
+  let n=0; for(const o of orders){ if(await saveOrder({...o, sid:b}, o)) n++; }
+  if(n<orders.length){ toast(`Samenvoegen gestopt: ${n} van ${orders.length} bestellingen overgezet. Probeer het opnieuw.`); return; }
+  const c0=catalog(); if((c0.products||[]).some(p=>p.sid===a)||(c0.suppliers||{})[a]){
+    const ok=await saveCat(c=>{ c.products.forEach(p=>{ if(p.sid===a) p.sid=b; }); const ca=c.suppliers[a], cb=c.suppliers[b];
+      if(ca&&(!cb||!(cb.days||[]).length)) c.suppliers[b]={buffer:(cb&&cb.buffer!=null)?cb.buffer:ca.buffer, days:(ca.days||[]).slice()}; delete c.suppliers[a]; });
+    if(!ok) return; }
+  const sa=(S.stock||{})[a]; if(sa&&sa.counts&&Object.keys(sa.counts).length){ const sb=(S.stock||{})[b]||{counts:{}};
+    if(!(await setDoc('voorraad/'+b,{...sb, counts:{...(sb.counts||{}), ...sa.counts}}))) return; await delDoc('voorraad/'+a); }
+  if(!(await saveCfg(c=>{ const x=c.suppliers.find(y=>y.id===a); if(x) x.archived=true; if(c.invSkip) delete c.invSkip[a]; }))) return;
+  toast(`${A} samengevoegd met ${Bn}: ${n} bestellingen overgezet, ${A} gearchiveerd`);
+}
 async function saveInvoice(){
   const sh=S.ui.sheet, v=sh.v, parts=invParts(v);
   if(!v.sid){ toast('Kies een leverancier.'); return; }
@@ -1486,6 +1600,7 @@ async function saveInvoice(){
   let n=0; for(const x of parts){ if(await saveOrder({id:newId('o'), sid:v.sid, pid:p.id, amount:x.amount, date:x.date, createdAt:new Date().toISOString(), dev:devId(), inv:nr||undefined})) n++; }
   if(n===parts.length) toast(`Factuur ${sname} ${eur(tot)} ingeboekt${parts.length>1?' over '+parts.length+' weken':''}`);
   else toast(`Let op: ${n} van ${parts.length} delen opgeslagen. Controleer de factuur bij Bestellingen.`);
+  if(v.qi!=null&&INVQ.items[v.qi]){ INVQ.items[v.qi].status=n===parts.length?'ingeboekt':'deels'; invNext(); }
 }
 
 /* ---------- grafiek ---------- */
@@ -1761,7 +1876,12 @@ function sheetView(){
       <label class="f" for="ss-n">Naam</label><input id="ss-n" class="inp" data-sv="name" data-fid="ss-n" value="${esc(v.name)}">
       <div class="row" style="margin-top:1rem"><button class="btn primary" data-act="saveSup">${st?'Opslaan':'Toevoegen'}</button>
       ${st?`<button class="btn danger" data-act="archSup">Verwijderen</button>`:''}</div>
-      ${st?`<p class="calm">Verwijderen archiveert de leverancier: oude bestellingen en analyses blijven kloppen en je kunt hem terugzetten.</p>`:''}`;
+      ${st?`<p class="calm">Verwijderen archiveert de leverancier: oude bestellingen en analyses blijven kloppen en je kunt hem terugzetten.</p>`:''}
+      ${st?(()=>{ const others=S.cfg.suppliers.filter(x=>!x.archived&&x.id!==st.id), to=v.mergeTo&&supById(v.mergeTo), no=S.orders.filter(o=>o.sid===st.id).length, np=(catalog().products||[]).filter(x=>x.sid===st.id).length;
+        return `<details style="margin-top:1rem" ${v.mergeTo?'open':''}><summary>Samenvoegen met een andere leverancier</summary>
+        <p class="calm">Gebruik dit als ${esc(st.name)} voortaan via een andere leverancier loopt. Alle ${no} bestellingen${np?` en ${np} producten voor het besteladvies`:''} gaan naar de gekozen leverancier, ook de getelde voorraad. Daarna wordt ${esc(st.name)} gearchiveerd. Dit is niet met één klik terug te draaien.</p>
+        <div class="trow"><select class="inp" data-sv="mergeTo"><option value="">Kies leverancier</option>${others.map(x=>`<option value="${x.id}" ${x.id===v.mergeTo?'selected':''}>${esc(x.name)}</option>`).join('')}</select>
+        ${to?(v.mergeConfirm?`<button class="btn danger" data-act="mergeSup">Ja, samenvoegen met ${esc(to.name)}</button>`:`<button class="btn" data-act="mergeSup">Samenvoegen</button>`):''}</div></details>`; })():''}`;
   }
   else if(sh.type==='rate'){
     const pct=parseNum(v.pct), fc=monthForecast(v.from);
@@ -1789,7 +1909,9 @@ function sheetView(){
   else if(sh.type==='inv'){
     const sups=S.cfg.suppliers.filter(s=>!s.archived||s.id===v.sid).slice().sort((a,b)=>(isInvSup(b)-isInvSup(a))||a.name.localeCompare(b.name,'nl'));
     const one=(v.weeks||[]).length===1?v.weeks[0]:null, canSkip=one&&one<isoWeekKey(todayYMD())&&!S.orders.some(o=>o.sid===v.sid&&isoWeekKey(o.date)===one);
-    h=`<h2>Factuur invoeren</h2><p class="muted">Wordt ingeboekt onder "Factuur", bedragen exclusief btw.</p>
+    const qi=v.qi!=null?INVQ.items[v.qi]:null, qn=INVQ.items.filter(x=>x.status!=='fout').length, qpos=qi?INVQ.items.filter((x,i)=>x.status!=='fout'&&i<=v.qi).length:0;
+    h=`<h2>Factuur invoeren</h2><p class="muted">${qi?`PDF ${qpos} van ${qn}: ${esc(qi.file)}. `:''}Wordt ingeboekt onder "Factuur", bedragen exclusief btw.</p>
+      ${qi&&qi.r?(qi.r.notes.length?`<div class="notice">${qi.r.notes.map(esc).join(' ')}</div>`:(qi.r.sure?'<p class="calm">Bedrag nagerekend: te betalen min btw komt overeen met het bedrag ex btw op de factuur.</p>':'')):''}
       <label class="f" for="si-sup">Leverancier</label><select id="si-sup" class="inp" data-sv="sid">${sups.map(s=>`<option value="${s.id}" ${s.id===v.sid?'selected':''}>${esc(s.name)}</option>`).join('')}</select>
       <div class="grid2" style="gap:.6rem"><div><label class="f" for="si-nr">Factuurnummer (optioneel)</label><input id="si-nr" class="inp" data-sv="nr" data-fid="si-nr" value="${esc(v.nr)}" autocomplete="off"></div>
       <div><label class="f" for="si-d">Factuurdatum</label><input id="si-d" type="date" class="inp" data-sv="date" data-fid="si-d" value="${esc(v.date)}" min="${S.years[0]}-01-01" max="${S.years[S.years.length-1]}-12-31"></div></div>
@@ -1797,7 +1919,7 @@ function sheetView(){
       <label class="f">Geldt voor week</label><div class="chips" style="flex-wrap:wrap">${invWeekChoices(v).map(w=>`<button data-act="invWeek" data-wk="${w}" aria-pressed="${(v.weeks||[]).includes(w)}" title="${weekRange(w)}">wk ${weekNo(w)}</button>`).join('')}</div>
       <p class="calm">Een factuur over meer weken (bijvoorbeeld "weken 45 & 46"): kies die weken, dan wordt het bedrag gelijk verdeeld.</p>
       <div class="preview" id="invpreview">${invPreviewHTML(v)}</div>
-      <div class="row" style="margin-top:1rem"><button class="btn primary" data-act="saveInv">${v.confirmDup?'Toch opslaan':'Factuur opslaan'}</button>${canSkip?`<button class="btn" data-act="invSkip">Geen levering in week ${weekNo(one)}</button>`:''}</div>`;
+      <div class="row" style="margin-top:1rem"><button class="btn primary" data-act="saveInv">${v.confirmDup?'Toch opslaan':'Factuur opslaan'}</button>${canSkip&&!qi?`<button class="btn" data-act="invSkip">Geen levering in week ${weekNo(one)}</button>`:''}${qi?`<button class="btn" data-act="invSkipQ">Overslaan</button>`:''}</div>`;
   }
   else if(sh.type==='person'){
     const p=sh.id?personById(sh.id):null;
@@ -1864,6 +1986,10 @@ document.addEventListener('click', async ev=>{
       u.sheet={type:'inv', id:null, v:{sid, nr:'', date, amount:'', weeks:[wk||isoWeekKey(date)], auto:!wk}}; break; }
     case 'invWeek':{ const v=sh.v, w=el.dataset.wk; v.weeks=(v.weeks||[]).includes(w)?v.weeks.filter(x=>x!==w):[...(v.weeks||[]),w].sort(); v.confirmDup=false; v.auto=false; break; }
     case 'saveInv': await saveInvoice(); return;
+    case 'mergeSup':{ const v=sh.v; if(!v.mergeTo) return; if(!v.mergeConfirm){ v.mergeConfirm=true; break; } const a=sh.id, b=v.mergeTo; u.sheet=null; bump(); await mergeSuppliers(a,b); return; }
+    case 'invOpenQ':{ const i=+el.dataset.i, it=INVQ.items[i]; if(it&&it.status!=='fout') invOpen(i); return; }
+    case 'invSkipQ':{ const qi=sh&&sh.v.qi; u.sheet=null; if(qi!=null&&INVQ.items[qi]) INVQ.items[qi].status='overgeslagen'; invNext(); return; }
+    case 'invClearQ': INVQ.items=[]; break;
     case 'invSkip':{ const v=sh.v, w=v.weeks[0], sid=v.sid; u.sheet=null;
       await saveCfg(c=>{ c.invSkip=c.invSkip||{}; const a=c.invSkip[sid]||(c.invSkip[sid]=[]); if(!a.includes(w)) a.push(w); });
       toast(`${supName(sid)} week ${weekNo(w)} gemarkeerd als geen levering`); return; }
@@ -1927,6 +2053,7 @@ document.addEventListener('change', async ev=>{
   const el=ev.target, k=el.dataset.ch, u=S.ui;
   if(el.dataset.sv && u.sheet && el.closest('.sheet')){ const key=el.dataset.sv, v=u.sheet.v, old=v[key];
     v[key]=el.type==='checkbox'?el.checked:el.value; delete el.dataset.dirty;
+    if(u.sheet.type==='sup'&&key==='mergeTo') v.mergeConfirm=false;
     if(u.sheet.type==='inv'){ v.confirmDup=false;
       /* week volgt de factuurdatum zolang die niet zelf is gekozen */
       if(key==='date'&&v.auto&&el.value) v.weeks=[isoWeekKey(el.value)]; }
@@ -1951,6 +2078,7 @@ document.addEventListener('change', async ev=>{
     case 'regstart': await saveCfg(c=>{ c.start=el.value||null; }); toast(el.value?'Budget telt vanaf '+fmtDate(el.value)+' '+el.value.slice(0,4):'Startdatum gewist'); return;
     case 'inclOut': u.imp.inclOut=el.checked; break;
     case 'file': if(el.files&&el.files[0]) readImportFile(el.files[0]); el.value=''; return;
+    case 'invPdf':{ const fs=el.files?[...el.files]:[]; el.value=''; if(fs.length) readInvoicePdfs(fs); return; }
     case 'supaFile':{ const f=el.files&&el.files[0]; el.value=''; if(!f) return;
       Object.assign(SUPA,{file:f.name, report:null, error:null, overwrite:false});
       try{ SUPA.csv=decodeText(await f.arrayBuffer()); }catch(e){ SUPA.error='Het bestand kon niet worden gelezen.'; bump(); return; }
@@ -1963,6 +2091,9 @@ document.addEventListener('change', async ev=>{
   }
   bump();
 });
+document.addEventListener('dragover', ev=>{ const di=ev.target.closest&&ev.target.closest('[data-dropinv]'); if(di){ ev.preventDefault(); di.classList.add('over'); } });
+document.addEventListener('dragleave', ev=>{ const di=ev.target.closest&&ev.target.closest('[data-dropinv]'); if(di) di.classList.remove('over'); });
+document.addEventListener('drop', ev=>{ const di=ev.target.closest&&ev.target.closest('[data-dropinv]'); if(!di) return; ev.preventDefault(); di.classList.remove('over'); const fs=ev.dataTransfer.files; if(fs&&fs.length) readInvoicePdfs(fs); });
 document.addEventListener('dragover', ev=>{ const d=ev.target.closest&&ev.target.closest('[data-drop]'); if(d){ ev.preventDefault(); d.classList.add('over'); } });
 document.addEventListener('dragleave', ev=>{ const d=ev.target.closest&&ev.target.closest('[data-drop]'); if(d) d.classList.remove('over'); });
 document.addEventListener('drop', ev=>{ const d=ev.target.closest&&ev.target.closest('[data-drop]'); if(!d) return; ev.preventDefault(); d.classList.remove('over'); const f=ev.dataTransfer.files&&ev.dataTransfer.files[0]; if(f) readImportFile(f); });
